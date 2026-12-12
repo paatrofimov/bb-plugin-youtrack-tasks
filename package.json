@@ -1,0 +1,45 @@
+{
+  "name": "bb-plugin-youtrack-tasks",
+  "version": "0.1.0",
+  "type": "module",
+  "keywords": [
+    "bb-plugin",
+    "youtrack",
+    "gitlab",
+    "merge-requests",
+    "tasks"
+  ],
+  "engines": {
+    "bb": ">=0.52",
+    "bbPluginSdk": ">=0.6.245"
+  },
+  "bb": {
+    "name": "YouTrack Tasks",
+    "description": "Track your YouTrack issues and linked GitLab merge requests from the sidebar footer and thread side panel.",
+    "branding": {
+      "icon": "ListTodo"
+    },
+    "server": "./server.ts",
+    "app": "./app.tsx"
+  },
+  "bbMarketplace": {
+    "category": "tasks-and-workflows",
+    "secondaryCategories": [
+      "code-and-reviews"
+    ]
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/paatrofimov/bb-plugin-youtrack-tasks.git"
+  },
+  "dependencies": {
+    "zod": "^4.6.5"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.245",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "typescript": "^5.7.0"
+  }
+}
