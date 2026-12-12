@@ -8,7 +8,7 @@ A bb plugin that shows a compact snapshot of the YouTrack issues assigned to you
 | --- | --- |
 | Sidebar footer, **YouTrack tasks** icon | A red number: how many issues need your attention. |
 | The same icon, clicked | Issue counts by status, the issues that need attention, and **Open all**. |
-| **YouTrack** tab in a thread's side panel | All issues grouped by status. Each issue lists its merge requests with their state, unresolved comments, CI, and approvals. Also reachable via the **Open YouTrack tasks** command in the command palette. |
+| **YouTrack** tab in a thread's side panel | **To review** (open GitLab MRs assigned to you as reviewer) and all your issues grouped by status, with time in status/review, duration sorting (`⏱`), and each issue's merge requests (state, unresolved comments, CI, approvals). Also reachable via **Open YouTrack tasks** in the command palette. |
 
 An issue needs attention when it is reopened, when its open merge request has conflicts, unresolved comments, or a failed CI run, or when it is released while a merge request is still open.
 

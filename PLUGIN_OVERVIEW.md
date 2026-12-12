@@ -3,7 +3,7 @@ A compact snapshot of your YouTrack issues and their GitLab merge requests, with
 ## What you get
 
 - A **YouTrack tasks** icon in the sidebar footer with a red count of the issues that need your attention. Click it for counts by status and the list of those issues.
-- A **YouTrack** tab in the thread side panel. It groups issues by status: Reopened, In progress, Review, Testing, Released. Each issue shows its merge requests on one line: state, conflicts, unresolved comments, CI, and approvals.
+- A **YouTrack** tab in the thread side panel. It shows GitLab merge requests waiting for your review (**To review**) and your issues grouped by status (Reopened, In progress, Review, Testing, Released), with time spent in the current status or in review, sorting by duration, and each issue's merge requests on one line: state, conflicts, unresolved comments, CI, and approvals.
 - **Back to work** on a resolved issue. It moves the issue to a state your YouTrack workflow allows, after you confirm.
 
 ## How it works

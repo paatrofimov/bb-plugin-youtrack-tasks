@@ -27,6 +27,15 @@ const mrSchema = z.object({
 });
 export type MergeRequest = z.infer<typeof mrSchema>;
 
+const reviewMrSchema = mrSchema.extend({
+  title: z.string(),
+  author: z.string(),
+  approvedByMe: z.boolean(),
+  /** ISO timestamp when review was requested from you (fallback: MR created_at). */
+  reviewSince: z.string(),
+});
+export type ReviewMergeRequest = z.infer<typeof reviewMrSchema>;
+
 const attentionSchema = z.object({ text: z.string(), tone: toneSchema, url: z.string() });
 export type Attention = z.infer<typeof attentionSchema>;
 
@@ -35,6 +44,8 @@ const issueSchema = z.object({
   title: z.string(),
   url: z.string(),
   state: z.string().nullable(),
+  /** ISO timestamp when the issue entered its current state (fallback: created). */
+  stateSince: z.string().nullable(),
   group: groupSchema,
   /** States the YouTrack workflow allows from the current one; filled for resolved issues only. */
   transitions: z.array(z.string()),
@@ -46,6 +57,7 @@ export type Issue = z.infer<typeof issueSchema>;
 const snapshotSchema = z.object({
   fetchedAt: z.string(),
   issues: z.array(issueSchema),
+  reviewMrs: z.array(reviewMrSchema),
   youtrackError: z.string().nullable(),
   gitlabError: z.string().nullable(),
 });
@@ -79,7 +91,14 @@ type YtCustomField = {
   value?: { name?: string } | null;
   possibleEvents?: { id?: string; presentation?: string }[];
 };
-type YtIssue = { idReadable: string; summary?: string; resolved?: number | null; customFields?: YtCustomField[] };
+type YtIssue = {
+  idReadable: string;
+  summary?: string;
+  created?: number | null;
+  resolved?: number | null;
+  customFields?: YtCustomField[];
+};
+type YtActivity = { timestamp?: number; field?: { name?: string } | null };
 type GlMr = {
   iid: number;
   project_id: number;
@@ -90,12 +109,14 @@ type GlMr = {
   source_branch: string;
   has_conflicts?: boolean;
   detailed_merge_status?: string;
+  created_at: string;
   updated_at: string;
+  author?: { id?: number; name?: string; username?: string };
   references?: { full?: string };
   reviewers?: unknown[];
 };
 
-const ISSUE_FIELDS = "idReadable,summary,resolved,customFields(id,name,$type,value(name),possibleEvents(id,presentation))";
+const ISSUE_FIELDS = "idReadable,summary,created,resolved,customFields(id,name,$type,value(name),possibleEvents(id,presentation))";
 
 function parseBaseUrl(raw: string, label: string): string {
   const trimmed = raw.trim().replace(/\/+$/, "");
@@ -190,9 +211,11 @@ export default async function plugin(bb: BbPluginApi) {
   let cached: { at: number; value: Snapshot } | null = null;
   let inflight: Promise<Snapshot> | null = null;
   let glabToken: { host: string; token: string | null } | null = null;
+  let glUser: { base: string; id: number; username: string } | null = null;
   settings.onChange(() => {
     cached = null;
     glabToken = null;
+    glUser = null;
   });
 
   async function youtrackAuth() {
@@ -254,18 +277,47 @@ export default async function plugin(bb: BbPluginApi) {
     return [...openIssues, ...resolvedIssues.filter((issue) => !seen.has(issue.idReadable) && (issue.resolved ?? 0) >= since)];
   }
 
-  async function readMergeRequests(): Promise<{ base: string; token: string; mrs: GlMr[] }> {
+  async function readStateSince(issue: YtIssue, fieldName: string): Promise<string | null> {
+    const activities = await youtrack<YtActivity[]>(
+      `/issues/${issue.idReadable}/activities?categories=CustomFieldCategory&fields=timestamp,field(name)&$top=200`,
+    ).catch(() => null);
+    let latest: number | null = null;
+    if (activities) {
+      for (const act of activities) {
+        if (act.field?.name === fieldName && typeof act.timestamp === "number") {
+          if (latest === null || act.timestamp > latest) latest = act.timestamp;
+        }
+      }
+    }
+    const ts = latest ?? issue.created ?? null;
+    return ts != null ? new Date(ts).toISOString() : null;
+  }
+
+  async function readMergeRequests(): Promise<{ base: string; token: string; username: string; mrs: GlMr[]; reviewMrs: GlMr[] }> {
     const s = await settings.get();
     const base = parseBaseUrl(s.gitlabUrl, "GitLab URL");
     const token = await gitlabToken(base, typeof s.gitlabToken === "string" ? s.gitlabToken : undefined);
+    if (glUser?.base !== base) {
+      const me = await gitlab<{ id: number; username: string }>(base, token, "/user");
+      glUser = { base, id: me.id, username: me.username };
+    }
     const after = new Date(Date.now() - s.mrLookbackDays * 24 * 60 * 60_000).toISOString();
-    const mrs = await gitlabPaginated<GlMr>(
-      base,
-      token,
-      `/merge_requests?scope=created_by_me&state=all&order_by=updated_at&sort=desc&updated_after=${encodeURIComponent(after)}&per_page=100`,
-      MAX_GITLAB_PAGES,
-    );
-    return { base, token, mrs };
+    const [mrs, assignedForReview] = await Promise.all([
+      gitlabPaginated<GlMr>(
+        base,
+        token,
+        `/merge_requests?scope=created_by_me&state=all&order_by=updated_at&sort=desc&updated_after=${encodeURIComponent(after)}&per_page=100`,
+        MAX_GITLAB_PAGES,
+      ),
+      gitlabPaginated<GlMr>(
+        base,
+        token,
+        `/merge_requests?state=opened&scope=all&reviewer_id=${glUser.id}&order_by=updated_at&sort=desc&per_page=100`,
+        2,
+      ).catch(() => []),
+    ]);
+    const reviewMrs = assignedForReview.filter((mr) => mr.author?.id !== glUser?.id);
+    return { base, token, username: glUser.username, mrs, reviewMrs };
   }
 
   async function gitlabRequest<T>(base: string, token: string, path: string): Promise<{ data: T; nextPage: string }> {
@@ -293,7 +345,17 @@ export default async function plugin(bb: BbPluginApi) {
     return all;
   }
 
-  async function describeMr(base: string, token: string, mr: GlMr): Promise<MergeRequest> {
+  type GlDiscussion = {
+    notes?: { resolvable?: boolean; resolved?: boolean; system?: boolean; body?: string; created_at?: string }[];
+  };
+  type GlApprovals = { approved_by?: { user?: { username?: string } }[] };
+
+  async function describeMrDetails(
+    base: string,
+    token: string,
+    mr: GlMr,
+    myUsername?: string,
+  ): Promise<{ summary: MergeRequest; approvedByMe: boolean; reviewSince: string }> {
     const project = mr.references?.full?.split("!")[0] ?? String(mr.project_id);
     const ref = `${project.split("/").pop()}!${mr.iid}`;
     const summary: MergeRequest = {
@@ -308,25 +370,41 @@ export default async function plugin(bb: BbPluginApi) {
       reviewers: mr.reviewers?.length ?? 0,
       mergeable: mr.detailed_merge_status === "mergeable",
     };
-    if (mr.state !== "opened") return summary;
+    if (mr.state !== "opened") return { summary, approvedByMe: false, reviewSince: mr.created_at };
     const prefix = `/projects/${mr.project_id}/merge_requests/${mr.iid}`;
     // Details are best effort: one failed read leaves its field empty instead of hiding the MR.
     const [detail, discussions, approvals] = await Promise.all([
       gitlab<{ head_pipeline?: { status?: string } | null }>(base, token, prefix).catch(() => null),
-      gitlabPaginated<{ notes?: { resolvable?: boolean; resolved?: boolean }[] }>(
-        base,
-        token,
-        `${prefix}/discussions?per_page=100`,
-        MAX_GITLAB_PAGES,
-      ).catch(() => null),
-      gitlab<{ approved_by?: unknown[] }>(base, token, `${prefix}/approvals`).catch(() => null),
+      gitlabPaginated<GlDiscussion>(base, token, `${prefix}/discussions?per_page=100`, MAX_GITLAB_PAGES).catch(() => null),
+      gitlab<GlApprovals>(base, token, `${prefix}/approvals`).catch(() => null),
     ]);
     summary.pipeline = detail?.head_pipeline?.status ?? null;
     summary.unresolved = discussions
       ? discussions.filter((d) => d.notes?.[0]?.resolvable && !d.notes[0].resolved).length
       : null;
     summary.approvals = approvals ? (approvals.approved_by?.length ?? 0) : null;
-    return summary;
+
+    const myLower = myUsername?.toLowerCase();
+    const approvedByMe = myLower
+      ? (approvals?.approved_by?.some((a) => a.user?.username?.toLowerCase() === myLower) ?? false)
+      : false;
+
+    let reviewSince = mr.created_at;
+    if (myLower && discussions) {
+      const mention = `@${myLower}`;
+      let latestReq: string | null = null;
+      for (const d of discussions) {
+        for (const n of d.notes ?? []) {
+          if (!n.system || !n.body || !n.created_at) continue;
+          const body = n.body.toLowerCase();
+          if (body.includes("requested review") && body.includes(mention)) {
+            if (!latestReq || n.created_at > latestReq) latestReq = n.created_at;
+          }
+        }
+      }
+      if (latestReq) reviewSince = latestReq;
+    }
+    return { summary, approvedByMe, reviewSince };
   }
 
   function attentionOf(issue: Omit<Issue, "attention">): Attention[] {
@@ -376,12 +454,32 @@ export default async function plugin(bb: BbPluginApi) {
 
     const unique = new Map<string, GlMr>();
     for (const { mrs } of matched) for (const mr of mrs) unique.set(mr.web_url, mr);
-    const described = new Map<string, MergeRequest>();
-    if (gl) {
-      const list = [...unique.values()];
-      const results = await mapLimit(list, DETAIL_CONCURRENCY, (mr) => describeMr(gl.base, gl.token, mr));
-      list.forEach((mr, index) => described.set(mr.web_url, results[index]));
-    }
+    for (const mr of gl?.reviewMrs ?? []) unique.set(mr.web_url, mr);
+
+    const described = new Map<string, { summary: MergeRequest; approvedByMe: boolean; reviewSince: string }>();
+    const stateSinceByIssue = new Map<string, string | null>();
+
+    await Promise.all([
+      gl
+        ? (async () => {
+            const list = [...unique.values()];
+            const results = await mapLimit(list, DETAIL_CONCURRENCY, (mr) =>
+              describeMrDetails(gl.base, gl.token, mr, gl.username),
+            );
+            list.forEach((mr, index) => described.set(mr.web_url, results[index]));
+          })()
+        : Promise.resolve(),
+      ytIssues.length
+        ? (async () => {
+            const results = await mapLimit(ytIssues, DETAIL_CONCURRENCY, (issue) => {
+              const field = issue.customFields?.find((f) => f.name === s.stateField);
+              const anyState = field ?? issue.customFields?.find((f) => f.$type?.includes("State"));
+              return readStateSince(issue, anyState?.name ?? s.stateField);
+            });
+            ytIssues.forEach((issue, index) => stateSinceByIssue.set(issue.idReadable, results[index]));
+          })()
+        : Promise.resolve(),
+    ]);
 
     const issues = matched.map(({ issue, mrs }) => {
       const field = issue.customFields?.find((f) => f.name === s.stateField);
@@ -394,19 +492,37 @@ export default async function plugin(bb: BbPluginApi) {
         title: cleanTitle(issue.summary ?? ""),
         url: `${ytBase}/issue/${issue.idReadable}`,
         state,
+        stateSince: stateSinceByIssue.get(issue.idReadable) ?? null,
         group,
         transitions:
           group === "released"
             ? (field?.possibleEvents ?? []).map((e) => e.presentation ?? e.id ?? "").filter(Boolean)
             : [],
-        mrs: mrs.map((mr) => described.get(mr.web_url)).filter((mr): mr is MergeRequest => mr !== undefined),
+        mrs: mrs
+          .map((mr) => described.get(mr.web_url)?.summary)
+          .filter((mr): mr is MergeRequest => mr !== undefined),
       };
       return { ...base, attention: attentionOf(base) };
     });
 
+    const reviewMrs: ReviewMergeRequest[] = (gl?.reviewMrs ?? [])
+      .map((mr): ReviewMergeRequest | null => {
+        const info = described.get(mr.web_url);
+        if (!info) return null;
+        return {
+          ...info.summary,
+          title: mr.title,
+          author: mr.author?.name ?? mr.author?.username ?? "",
+          approvedByMe: info.approvedByMe,
+          reviewSince: info.reviewSince,
+        };
+      })
+      .filter((mr): mr is ReviewMergeRequest => mr !== null);
+
     return {
       fetchedAt: new Date().toISOString(),
       issues,
+      reviewMrs,
       youtrackError: issuesResult.status === "rejected" ? errorText(issuesResult.reason) : null,
       gitlabError: mrsResult.status === "rejected" ? errorText(mrsResult.reason) : null,
     };

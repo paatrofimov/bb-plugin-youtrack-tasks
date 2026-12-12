@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { CSSProperties, MouseEvent, ReactNode } from "react";
 import { definePluginApp, experimental_useAppPanel, useBbContext, useBbNavigate, useRpc } from "@get-bb/plugin-sdk/app";
-import type { Attention, Group, Issue, MergeRequest, rpcContract, Snapshot, Tone } from "./server";
+import type { Attention, Group, Issue, MergeRequest, ReviewMergeRequest, rpcContract, Snapshot, Tone } from "./server";
 
 const POLL_MS = 2 * 60_000;
 const FOOTER_LABEL = "YouTrack tasks";
@@ -42,12 +42,15 @@ function useRegisterThreadPanel({ threadId }: { threadId: string }): boolean {
   }, [threadId, panel]);
   return true;
 }
+type FocusTarget = Group | "toReview";
+type SortDir = "none" | "desc" | "asc";
+
 type StoreState = {
   snapshot: Snapshot | null;
   error: string | null;
   loading: boolean;
-  /** Group the footer asked the tab to show; the tab scrolls to it once. */
-  focusGroup: Group | null;
+  /** Group or section the footer asked the tab to show; the tab scrolls to it once. */
+  focusGroup: FocusTarget | null;
 };
 
 // One poll shared by the footer disclosure, its badge and the tab.
@@ -113,6 +116,35 @@ function ago(iso: string): string {
   if (minutes < 1) return "just now";
   if (minutes < 60) return `${minutes} min ago`;
   return `${Math.round(minutes / 60)} h ago`;
+}
+
+function durationMs(iso: string | null): number {
+  if (!iso) return -1;
+  const parsed = Date.parse(iso);
+  return Number.isNaN(parsed) ? -1 : Math.max(0, Date.now() - parsed);
+}
+
+function durationShort(iso: string | null): string | null {
+  const ms = durationMs(iso);
+  if (ms < 0) return null;
+  const minutes = Math.floor(ms / 60_000);
+  if (minutes < 1) return "<1m";
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h`;
+  return `${Math.floor(hours / 24)}d`;
+}
+
+function sortBySince<T>(items: T[], getSince: (item: T) => string | null, dir: SortDir): T[] {
+  if (dir === "none") return items;
+  return [...items].sort((a, b) => {
+    const da = durationMs(getSince(a));
+    const db = durationMs(getSince(b));
+    if (da < 0 && db < 0) return 0;
+    if (da < 0) return 1;
+    if (db < 0) return -1;
+    return dir === "desc" ? db - da : da - db;
+  });
 }
 
 function attentionIssues(issues: Issue[]): Issue[] {
@@ -283,6 +315,19 @@ function BackToWork({ issue }: { issue: Issue }) {
   );
 }
 
+function DurationBadge({ since, label }: { since: string | null; label: string }) {
+  const text = durationShort(since);
+  if (!text || !since) return null;
+  return (
+    <span
+      className="shrink-0 tabular-nums text-[11px] text-muted-foreground"
+      title={`${label} since ${new Date(since).toLocaleString()}`}
+    >
+      {text}
+    </span>
+  );
+}
+
 function IssueRow({ issue }: { issue: Issue }) {
   const released = issue.group === "released";
   return (
@@ -292,11 +337,68 @@ function IssueRow({ issue }: { issue: Issue }) {
         <span className="min-w-0 flex-1 truncate" title={issue.title}>
           {issue.title}
         </span>
+        <DurationBadge since={issue.stateSince} label={`In ${issue.state ?? issue.group}`} />
         {released || issue.group === "other" ? <span className="shrink-0 text-[11px] text-muted-foreground">{issue.state}</span> : null}
         {released ? <BackToWork issue={issue} /> : null}
       </div>
       <div className="mt-1 flex flex-wrap gap-1.5 pl-4">
         {issue.mrs.length ? issue.mrs.map((mr) => <MrChip key={mr.url} mr={mr} released={released} />) : <span className="rounded-full border px-2 py-px text-[11px] text-muted-foreground">no MR</span>}
+      </div>
+    </div>
+  );
+}
+
+function ReviewMrRow({ mr }: { mr: ReviewMergeRequest }) {
+  const parts: string[] = [];
+  let tone: Tone = mr.approvedByMe ? "ok" : mr.draft ? "muted" : "warn";
+  const raise = (next: Tone) => {
+    const order: Tone[] = ["muted", "ok", "warn", "bad"];
+    if (order.indexOf(next) > order.indexOf(tone)) tone = next;
+  };
+  if (mr.draft) parts.push("draft");
+  else if (mr.approvedByMe) parts.push("approved by you");
+  else parts.push("awaiting your review");
+  if (mr.conflicts) {
+    parts.push("conflicts");
+    raise("bad");
+  }
+  if (mr.unresolved) {
+    parts.push(`${mr.unresolved} unresolved`);
+    raise("warn");
+  }
+  const ci = pipelineLabel(mr.pipeline);
+  if (ci) {
+    parts.push(ci.text);
+    raise(ci.tone);
+  }
+  if (mr.approvals) parts.push(`${mr.approvals} approval${mr.approvals > 1 ? "s" : ""}`);
+
+  return (
+    <div className="border-b py-1.5" style={{ borderColor: "var(--border)" }}>
+      <div className="flex items-baseline gap-2.5">
+        <ExternalLink
+          href={mr.url}
+          title={`Open ${mr.ref} in GitLab`}
+          className="shrink-0 font-mono text-xs no-underline hover:underline"
+          style={{ color: "var(--brand)" }}
+        >
+          {mr.ref}
+        </ExternalLink>
+        <span className="min-w-0 flex-1 truncate" title={mr.title}>
+          {mr.title}
+        </span>
+        <DurationBadge since={mr.reviewSince} label="In your review" />
+        {mr.author ? <span className="shrink-0 text-[11px] text-muted-foreground">{mr.author}</span> : null}
+      </div>
+      <div className="mt-1 flex flex-wrap gap-1.5 pl-4">
+        <ExternalLink
+          href={mr.url}
+          title={`Open ${mr.ref} in GitLab`}
+          className="whitespace-nowrap rounded-full border px-2 py-px text-[11px] text-muted-foreground no-underline hover:bg-accent"
+          style={{ borderColor: "var(--border)", ...TONE_STYLE[tone] }}
+        >
+          {parts.join(" · ")}
+        </ExternalLink>
       </div>
     </div>
   );
@@ -317,29 +419,47 @@ function Problems({ snapshot, error }: { snapshot: Snapshot | null; error: strin
 function TasksTab() {
   const state = useTasks();
   const [onlyAttention, setOnlyAttention] = useState(false);
-  const groupRefs = useRef(new Map<Group, HTMLDivElement>());
+  const [sortDir, setSortDir] = useState<SortDir>("none");
+  const sectionRefs = useRef(new Map<FocusTarget, HTMLDivElement>());
   const issues = state.snapshot?.issues ?? [];
+  const reviewMrs = state.snapshot?.reviewMrs ?? [];
   const shown = onlyAttention ? attentionIssues(issues) : issues;
+  const shownReviewMrs = sortBySince(
+    onlyAttention ? reviewMrs.filter((mr) => !mr.draft && !mr.approvedByMe) : reviewMrs,
+    (mr) => mr.reviewSince,
+    sortDir,
+  );
+  const pendingReviewCount = reviewMrs.filter((mr) => !mr.draft && !mr.approvedByMe).length;
 
   useEffect(() => {
     if (!state.focusGroup || !state.snapshot) return;
     setOnlyAttention(false);
-    const group = state.focusGroup;
+    const target = state.focusGroup;
     setStore({ focusGroup: null });
-    requestAnimationFrame(() => groupRefs.current.get(group)?.scrollIntoView({ block: "start" }));
+    requestAnimationFrame(() => sectionRefs.current.get(target)?.scrollIntoView({ block: "start" }));
   }, [state.focusGroup, state.snapshot]);
 
-  const toggle = (active: boolean, label: string, onClick: () => void) => (
-    <button type="button" className={`rounded-full border px-2 py-0.5 ${active ? "bg-accent text-foreground" : ""}`} onClick={onClick}>
+  const cycleSort = () => setSortDir((prev) => (prev === "none" ? "desc" : prev === "desc" ? "asc" : "none"));
+  const sortLabel = sortDir === "desc" ? "⏱ ↓" : sortDir === "asc" ? "⏱ ↑" : "⏱ ↕";
+  const sortTitle =
+    sortDir === "desc"
+      ? "Sorted by time: longest first (click for shortest)"
+      : sortDir === "asc"
+        ? "Sorted by time: shortest first (click to reset)"
+        : "Sort by time in status";
+
+  const toggle = (active: boolean, label: string, onClick: () => void, title?: string) => (
+    <button type="button" title={title} className={`rounded-full border px-2 py-0.5 ${active ? "bg-accent text-foreground" : ""}`} onClick={onClick}>
       {label}
     </button>
   );
 
   return (
     <div className="text-[13px]">
-      <div className="mb-1 flex items-center gap-2 text-xs text-muted-foreground">
-        {toggle(!onlyAttention, `All ${issues.length}`, () => setOnlyAttention(false))}
-        {toggle(onlyAttention, `Needs attention ${attentionIssues(issues).length}`, () => setOnlyAttention(true))}
+      <div className="mb-1 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+        {toggle(!onlyAttention, `All ${issues.length + reviewMrs.length}`, () => setOnlyAttention(false))}
+        {toggle(onlyAttention, `Needs attention ${attentionIssues(issues).length + pendingReviewCount}`, () => setOnlyAttention(true))}
+        {toggle(sortDir !== "none", sortLabel, cycleSort, sortTitle)}
         <span className="flex-1" />
         <button type="button" className="hover:text-foreground" onClick={() => load(true)} disabled={state.loading}>
           {state.loading ? "updating…" : `↻ ${state.snapshot ? ago(state.snapshot.fetchedAt) : ""}`}
@@ -347,15 +467,35 @@ function TasksTab() {
       </div>
       <Problems snapshot={state.snapshot} error={state.error} />
       {!state.snapshot && !state.error ? <div className="py-4 text-muted-foreground">Loading…</div> : null}
+      {shownReviewMrs.length ? (
+        <div
+          ref={(element) => {
+            if (element) sectionRefs.current.set("toReview", element);
+            else sectionRefs.current.delete("toReview");
+          }}
+        >
+          <div className="mb-0.5 mt-3 flex items-center gap-1.5 text-[11px] uppercase tracking-wide text-muted-foreground">
+            <span className="inline-block size-[7px] rounded-full" style={{ background: "var(--warning, #c79a2e)" }} />
+            To review · {shownReviewMrs.length}
+          </div>
+          {shownReviewMrs.map((mr) => (
+            <ReviewMrRow key={mr.url} mr={mr} />
+          ))}
+        </div>
+      ) : null}
       {GROUPS.map((group) => {
-        const items = shown.filter((issue) => issue.group === group.id);
+        const items = sortBySince(
+          shown.filter((issue) => issue.group === group.id),
+          (issue) => issue.stateSince,
+          sortDir,
+        );
         if (!items.length) return null;
         return (
           <div
             key={group.id}
             ref={(element) => {
-              if (element) groupRefs.current.set(group.id, element);
-              else groupRefs.current.delete(group.id);
+              if (element) sectionRefs.current.set(group.id, element);
+              else sectionRefs.current.delete(group.id);
             }}
           >
             <div className="mb-0.5 mt-3 flex items-center gap-1.5 text-[11px] uppercase tracking-wide text-muted-foreground">
@@ -368,7 +508,7 @@ function TasksTab() {
           </div>
         );
       })}
-      {state.snapshot && !shown.length ? <div className="py-4 text-muted-foreground">Nothing here.</div> : null}
+      {state.snapshot && !shown.length && !shownReviewMrs.length ? <div className="py-4 text-muted-foreground">Nothing here.</div> : null}
     </div>
   );
 }
@@ -390,8 +530,9 @@ function FooterDisclosure({ dismiss }: { dismiss(): void }) {
   const panel = experimental_useAppPanel();
   const [noThread, setNoThread] = useState(false);
   const issues = state.snapshot?.issues ?? [];
+  const reviewMrs = state.snapshot?.reviewMrs ?? [];
   const byGroup = counts(issues);
-  const openTab = (group: Group | null) => {
+  const openTab = (group: FocusTarget | null) => {
     const targetPanel =
       (threadId ? threadPanels.get(threadId) : undefined) ??
       (threadPanels.size === 1 ? threadPanels.values().next().value : undefined) ??
@@ -413,6 +554,12 @@ function FooterDisclosure({ dismiss }: { dismiss(): void }) {
       </div>
       <Problems snapshot={state.snapshot} error={state.error} />
       <div className="my-2 flex flex-wrap gap-1">
+        {reviewMrs.length ? (
+          <button type="button" className="rounded-full border px-1.5 py-px text-[11.5px] hover:bg-accent" title="Show MRs awaiting your review in the YouTrack tab" onClick={() => openTab("toReview")}>
+            To review
+            <b className="ml-1">{reviewMrs.length}</b>
+          </button>
+        ) : null}
         {GROUPS.filter((group) => byGroup.get(group.id)).map((group) => (
           <button key={group.id} type="button" className="rounded-full border px-1.5 py-px text-[11.5px] hover:bg-accent" title={`Show ${group.title} in the YouTrack tab`} onClick={() => openTab(group.id)}>
             {group.title}
