@@ -11,8 +11,10 @@ const TAB = { id: "youtrack-tasks", context: { kind: "thread" as const }, availa
 const GROUPS: { id: Group; title: string; color: string }[] = [
   { id: "reopened", title: "Reopened", color: "var(--destructive)" },
   { id: "inProgress", title: "In progress", color: "var(--brand, #4e8fd6)" },
-  { id: "review", title: "Review", color: "var(--warning, #c79a2e)" },
+  { id: "review", title: "In review", color: "var(--warning, #c79a2e)" },
   { id: "testing", title: "Testing", color: "var(--success, #3fa58a)" },
+  { id: "awaitingMerge", title: "Awaiting merge", color: "var(--brand, #4e8fd6)" },
+  { id: "awaitingRelease", title: "Awaiting release", color: "var(--muted-foreground)" },
   { id: "released", title: "Released", color: "var(--muted-foreground)" },
   { id: "other", title: "Other", color: "var(--muted-foreground)" },
 ];
@@ -21,6 +23,7 @@ const TONE_STYLE: Record<Tone, CSSProperties> = {
   bad: { color: "var(--destructive-text)", borderColor: "var(--destructive)" },
   warn: { color: "var(--warning-text)", borderColor: "var(--warning)" },
   ok: { color: "var(--success)", borderColor: "var(--success)" },
+  info: { color: "var(--brand, #4e8fd6)", borderColor: "var(--brand, #4e8fd6)" },
   muted: {},
 };
 
@@ -51,10 +54,23 @@ type StoreState = {
   loading: boolean;
   /** Group or section the footer asked the tab to show; the tab scrolls to it once. */
   focusGroup: FocusTarget | null;
+  /** YouTrack project keys to show issues of; empty shows all projects. */
+  projects: string[];
 };
 
+function selectProjects(projects: string[]) {
+  setStore({ projects });
+  // A failed save keeps the choice on screen until bb reloads.
+  storeRpc?.call("setProjectFilter", { projects }).catch(() => undefined);
+}
+
+function toggleProject(project: string) {
+  const current = storeState.projects;
+  selectProjects(current.includes(project) ? current.filter((p) => p !== project) : [...current, project]);
+}
+
 // One poll shared by the footer disclosure, its badge and the tab.
-let storeState: StoreState = { snapshot: null, error: null, loading: false, focusGroup: null };
+let storeState: StoreState = { snapshot: null, error: null, loading: false, focusGroup: null, projects: [] };
 const listeners = new Set<() => void>();
 let subscribers = 0;
 let pollTimer: ReturnType<typeof setInterval> | null = null;
@@ -97,6 +113,7 @@ function useTasks() {
     storeRpc = rpc;
     subscribers += 1;
     if (subscribers === 1) {
+      rpc.call("projectFilter", {}).then(({ projects }) => setStore({ projects }), () => undefined);
       load(false);
       pollTimer = setInterval(() => load(false), POLL_MS);
     }
@@ -147,13 +164,22 @@ function sortBySince<T>(items: T[], getSince: (item: T) => string | null, dir: S
   });
 }
 
+function projectOf(issue: Issue): string {
+  return issue.id.slice(0, issue.id.lastIndexOf("-"));
+}
+
+function visibleIssues(state: StoreState): Issue[] {
+  const issues = state.snapshot?.issues ?? [];
+  return state.projects.length ? issues.filter((issue) => state.projects.includes(projectOf(issue))) : issues;
+}
+
 function attentionIssues(issues: Issue[]): Issue[] {
   return issues.filter((issue) => issue.attention.length > 0);
 }
 
-function counts(issues: Issue[]): Map<Group, number> {
-  const result = new Map<Group, number>();
-  for (const issue of issues) result.set(issue.group, (result.get(issue.group) ?? 0) + 1);
+function counts<K>(issues: Issue[], keyOf: (issue: Issue) => K): Map<K, number> {
+  const result = new Map<K, number>();
+  for (const issue of issues) result.set(keyOf(issue), (result.get(keyOf(issue)) ?? 0) + 1);
   return result;
 }
 
@@ -185,23 +211,33 @@ function IssueId({ issue }: { issue: Issue }) {
   );
 }
 
+const REVIEW_LABEL: Record<NonNullable<MergeRequest["review"]>, string> = {
+  changesRequested: "changes requested",
+  reReview: "re-review",
+  inReview: "in review",
+};
+
+function awaitsReviewer(mr: MergeRequest): boolean {
+  return mr.review === "inReview" || mr.review === "reReview";
+}
+
 function mrParts(mr: MergeRequest, released: boolean): { text: string; tone: Tone } {
   const parts: string[] = [];
   let tone: Tone = "muted";
   const raise = (next: Tone) => {
-    const order: Tone[] = ["muted", "ok", "warn", "bad"];
+    const order: Tone[] = ["muted", "info", "ok", "warn", "bad"];
     if (order.indexOf(next) > order.indexOf(tone)) tone = next;
   };
   if (mr.state === "opened") {
-    parts.push(mr.draft ? "draft" : released ? "still open" : "open");
-    if (released) raise("warn");
+    parts.push(mr.draft ? "draft" : released ? "still open" : mr.review ? REVIEW_LABEL[mr.review] : "open");
+    if (released || mr.review === "changesRequested") raise("warn");
     if (mr.conflicts) {
       parts.push("conflicts");
       raise("bad");
     }
     if (mr.unresolved) {
       parts.push(`${mr.unresolved} unresolved`);
-      raise("warn");
+      if (!awaitsReviewer(mr)) raise("warn");
     }
     const ci = pipelineLabel(mr.pipeline);
     if (ci) {
@@ -348,15 +384,22 @@ function IssueRow({ issue }: { issue: Issue }) {
   );
 }
 
+function awaitsMyReview(mr: ReviewMergeRequest): boolean {
+  return !mr.draft && !mr.approvedByMe && !mr.changesRequestedByMe;
+}
+
 function ReviewMrRow({ mr }: { mr: ReviewMergeRequest }) {
   const parts: string[] = [];
-  let tone: Tone = mr.approvedByMe ? "ok" : mr.draft ? "muted" : "warn";
+  let tone: Tone = mr.approvedByMe ? "ok" : mr.draft ? "muted" : mr.changesRequestedByMe ? "info" : "warn";
   const raise = (next: Tone) => {
-    const order: Tone[] = ["muted", "ok", "warn", "bad"];
+    // Conflicts and CI are the author's to fix until they ask for your review again.
+    if (!awaitsMyReview(mr)) return;
+    const order: Tone[] = ["muted", "info", "ok", "warn", "bad"];
     if (order.indexOf(next) > order.indexOf(tone)) tone = next;
   };
   if (mr.draft) parts.push("draft");
   else if (mr.approvedByMe) parts.push("approved by you");
+  else if (mr.changesRequestedByMe) parts.push("changes requested by you");
   else parts.push("awaiting your review");
   if (mr.conflicts) {
     parts.push("conflicts");
@@ -374,7 +417,7 @@ function ReviewMrRow({ mr }: { mr: ReviewMergeRequest }) {
   if (mr.approvals) parts.push(`${mr.approvals} approval${mr.approvals > 1 ? "s" : ""}`);
 
   return (
-    <div className="border-b py-1.5" style={{ borderColor: "var(--border)" }}>
+    <div className={`border-b py-1.5${awaitsMyReview(mr) ? "" : " opacity-50"}`} style={{ borderColor: "var(--border)" }}>
       <div className="flex items-baseline gap-2.5">
         <ExternalLink
           href={mr.url}
@@ -421,15 +464,15 @@ function TasksTab() {
   const [onlyAttention, setOnlyAttention] = useState(false);
   const [sortDir, setSortDir] = useState<SortDir>("none");
   const sectionRefs = useRef(new Map<FocusTarget, HTMLDivElement>());
-  const issues = state.snapshot?.issues ?? [];
+  const issues = visibleIssues(state);
+  const projects = counts(state.snapshot?.issues ?? [], projectOf);
   const reviewMrs = state.snapshot?.reviewMrs ?? [];
   const shown = onlyAttention ? attentionIssues(issues) : issues;
-  const shownReviewMrs = sortBySince(
-    onlyAttention ? reviewMrs.filter((mr) => !mr.draft && !mr.approvedByMe) : reviewMrs,
-    (mr) => mr.reviewSince,
-    sortDir,
-  );
-  const pendingReviewCount = reviewMrs.filter((mr) => !mr.draft && !mr.approvedByMe).length;
+  // Array.prototype.sort is stable, so the duration order survives within each part.
+  const shownReviewMrs = [
+    ...sortBySince(onlyAttention ? reviewMrs.filter(awaitsMyReview) : reviewMrs, (mr) => mr.reviewSince, sortDir),
+  ].sort((a, b) => Number(awaitsMyReview(b)) - Number(awaitsMyReview(a)));
+  const pendingReviewCount = reviewMrs.filter(awaitsMyReview).length;
 
   useEffect(() => {
     if (!state.focusGroup || !state.snapshot) return;
@@ -465,6 +508,18 @@ function TasksTab() {
           {state.loading ? "updating…" : `↻ ${state.snapshot ? ago(state.snapshot.fetchedAt) : ""}`}
         </button>
       </div>
+      {projects.size > 1 || state.projects.length ? (
+        <div className="mb-1 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+          {toggle(!state.projects.length, "All projects", () => selectProjects([]))}
+          {[...new Set([...projects.keys(), ...state.projects])]
+            .sort((a, b) => (projects.get(b) ?? 0) - (projects.get(a) ?? 0))
+            .map((project) => (
+              <span key={project}>
+                {toggle(state.projects.includes(project), `${project} ${projects.get(project) ?? 0}`, () => toggleProject(project), "Click to add or remove this project")}
+              </span>
+            ))}
+        </div>
+      ) : null}
       <Problems snapshot={state.snapshot} error={state.error} />
       {!state.snapshot && !state.error ? <div className="py-4 text-muted-foreground">Loading…</div> : null}
       {shownReviewMrs.length ? (
@@ -476,7 +531,7 @@ function TasksTab() {
         >
           <div className="mb-0.5 mt-3 flex items-center gap-1.5 text-[11px] uppercase tracking-wide text-muted-foreground">
             <span className="inline-block size-[7px] rounded-full" style={{ background: "var(--warning, #c79a2e)" }} />
-            To review · {shownReviewMrs.length}
+            Review requests · {shownReviewMrs.length}
           </div>
           {shownReviewMrs.map((mr) => (
             <ReviewMrRow key={mr.url} mr={mr} />
@@ -529,9 +584,9 @@ function FooterDisclosure({ dismiss }: { dismiss(): void }) {
   const { threadId } = useBbContext();
   const panel = experimental_useAppPanel();
   const [noThread, setNoThread] = useState(false);
-  const issues = state.snapshot?.issues ?? [];
+  const issues = visibleIssues(state);
   const reviewMrs = state.snapshot?.reviewMrs ?? [];
-  const byGroup = counts(issues);
+  const byGroup = counts(issues, (issue) => issue.group);
   const openTab = (group: FocusTarget | null) => {
     const targetPanel =
       (threadId ? threadPanels.get(threadId) : undefined) ??
@@ -547,7 +602,10 @@ function FooterDisclosure({ dismiss }: { dismiss(): void }) {
   return (
     <div className="p-2 text-xs">
       <div className="flex items-center justify-between font-semibold">
-        {FOOTER_LABEL}
+        <span>
+          {FOOTER_LABEL}
+          {state.projects.length ? <span className="font-normal text-muted-foreground"> · {state.projects.join(", ")}</span> : null}
+        </span>
         <button type="button" className="font-normal text-muted-foreground hover:text-foreground" onClick={() => load(true)} disabled={state.loading}>
           {state.loading ? "updating…" : `${state.snapshot ? ago(state.snapshot.fetchedAt) : ""} ↻`}
         </button>
@@ -555,8 +613,8 @@ function FooterDisclosure({ dismiss }: { dismiss(): void }) {
       <Problems snapshot={state.snapshot} error={state.error} />
       <div className="my-2 flex flex-wrap gap-1">
         {reviewMrs.length ? (
-          <button type="button" className="rounded-full border px-1.5 py-px text-[11.5px] hover:bg-accent" title="Show MRs awaiting your review in the YouTrack tab" onClick={() => openTab("toReview")}>
-            To review
+          <button type="button" className="rounded-full border px-1.5 py-px text-[11.5px] hover:bg-accent" title="Show merge requests where you are a reviewer in the YouTrack tab" onClick={() => openTab("toReview")}>
+            Review requests
             <b className="ml-1">{reviewMrs.length}</b>
           </button>
         ) : null}
@@ -586,7 +644,7 @@ function FooterDisclosure({ dismiss }: { dismiss(): void }) {
  */
 function FooterBadge() {
   const state = useTasks();
-  const count = attentionIssues(state.snapshot?.issues ?? []).length;
+  const count = attentionIssues(visibleIssues(state)).length;
   const countRef = useRef(count);
   countRef.current = count;
   const syncRef = useRef<() => void>(() => {});

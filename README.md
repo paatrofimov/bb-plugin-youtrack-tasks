@@ -8,9 +8,9 @@ A bb plugin that shows a compact snapshot of the YouTrack issues assigned to you
 | --- | --- |
 | Sidebar footer, **YouTrack tasks** icon | A red number: how many issues need your attention. |
 | The same icon, clicked | Issue counts by status, the issues that need attention, and **Open all**. |
-| **YouTrack** tab in a thread's side panel | **To review** (open GitLab MRs assigned to you as reviewer) and all your issues grouped by status, with time in status/review, duration sorting (`⏱`), and each issue's merge requests (state, unresolved comments, CI, approvals). Also reachable via **Open YouTrack tasks** in the command palette. |
+| **YouTrack** tab in a thread's side panel | **Review requests** (open GitLab MRs assigned to you as reviewer) and all your issues grouped by status (issues that need no testing go to **Awaiting merge** while in a testing state, and to **Awaiting release** once all their MRs are merged), with time in status/review, duration sorting (`⏱`), and each issue's merge requests (state, unresolved comments, CI, approvals). Also reachable via **Open YouTrack tasks** in the command palette. |
 
-An issue needs attention when it is reopened, when its open merge request has conflicts, unresolved comments, or a failed CI run, or when it is released while a merge request is still open.
+An issue needs attention when it is reopened, when its open merge request has conflicts, a failed CI run, changes requested by a reviewer, or unresolved comments while no reviewer is reviewing it (first review or re-review after changes), or when it is released while a merge request is still open. Project buttons in the tab show issues of the YouTrack projects you pick (several at once) or of all; the choice also applies to the footer counts and is stored by the bb server, so every thread and window shares it. Review requests are shown for any project. A merge request in **Review requests** needs attention until you approve it or request changes; drafts never do. The rest (approved by you, changes requested by you, drafts) are dimmed and listed last.
 
 Resolved issues get a **Back to work** button. It offers only the states the YouTrack workflow allows from the current one, and it changes nothing until you confirm.
 

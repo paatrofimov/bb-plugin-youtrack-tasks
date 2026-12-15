@@ -5,10 +5,10 @@ import { z } from "zod";
 
 const execFileAsync = promisify(execFile);
 
-const groupSchema = z.enum(["reopened", "inProgress", "review", "testing", "released", "other"]);
+const groupSchema = z.enum(["reopened", "inProgress", "review", "testing", "awaitingMerge", "awaitingRelease", "released", "other"]);
 export type Group = z.infer<typeof groupSchema>;
 
-const toneSchema = z.enum(["bad", "warn", "ok", "muted"]);
+const toneSchema = z.enum(["bad", "warn", "ok", "info", "muted"]);
 export type Tone = z.infer<typeof toneSchema>;
 
 const mrSchema = z.object({
@@ -23,6 +23,11 @@ const mrSchema = z.object({
   pipeline: z.string().nullable(),
   approvals: z.number().nullable(),
   reviewers: z.number(),
+  /**
+   * From reviewer states: `changesRequested` – some reviewer requested changes; `reReview` – review was requested
+   * again after changes had been requested; `inReview` – waiting for the first review; null – nobody to wait for.
+   */
+  review: z.enum(["changesRequested", "reReview", "inReview"]).nullable(),
   mergeable: z.boolean(),
 });
 export type MergeRequest = z.infer<typeof mrSchema>;
@@ -31,6 +36,8 @@ const reviewMrSchema = mrSchema.extend({
   title: z.string(),
   author: z.string(),
   approvedByMe: z.boolean(),
+  /** Your reviewer state in GitLab is `requested_changes`. */
+  changesRequestedByMe: z.boolean(),
   /** ISO timestamp when review was requested from you (fallback: MR created_at). */
   reviewSince: z.string(),
 });
@@ -63,10 +70,22 @@ const snapshotSchema = z.object({
 });
 export type Snapshot = z.infer<typeof snapshotSchema>;
 
+/** YouTrack project keys to show issues of; empty shows all projects. */
+const projectFilterSchema = z.object({ projects: z.array(z.string().min(1).max(50)).max(50) });
+const PROJECT_FILTER_KEY = "projectFilter";
+
 export const rpcContract = defineRpcContract({
   snapshot: {
     input: z.object({ refresh: z.boolean() }),
     output: snapshotSchema,
+  },
+  projectFilter: {
+    input: z.object({}),
+    output: projectFilterSchema,
+  },
+  setProjectFilter: {
+    input: projectFilterSchema,
+    output: projectFilterSchema,
   },
   moveState: {
     input: z.object({
@@ -143,6 +162,8 @@ function cleanTitle(summary: string): string {
   return summary.replace(/^\s*\[[^\]]*\]\s*/, "").trim() || summary;
 }
 
+const NO_VALUES = new Set(["no", "нет", "false"]);
+
 function groupOf(state: string | null, resolved: boolean, hasStateField: boolean): Group {
   if (resolved) return "released";
   if (!hasStateField) return "other";
@@ -186,6 +207,12 @@ export default async function plugin(bb: BbPluginApi) {
       default: "Assignee: me #Unresolved",
     },
     stateField: { type: "string", label: "State field", description: "Custom field that holds the issue state.", default: "State" },
+    needTestingField: {
+      type: "string",
+      label: "Need testing field",
+      description: "Custom field that says whether the issue needs testing. With \"no\" here, an issue whose merge requests are all merged is shown as Awaiting release, and an issue in a testing state with unmerged ones as Awaiting merge.",
+      default: "Need testing",
+    },
     releasedDays: {
       type: "number",
       label: "Show resolved issues for (days)",
@@ -349,13 +376,10 @@ export default async function plugin(bb: BbPluginApi) {
     notes?: { resolvable?: boolean; resolved?: boolean; system?: boolean; body?: string; created_at?: string }[];
   };
   type GlApprovals = { approved_by?: { user?: { username?: string } }[] };
+  type GlReviewer = { user?: { username?: string }; state?: string };
+  type MrDetails = { summary: MergeRequest; approvedByMe: boolean; changesRequestedByMe: boolean; reviewSince: string };
 
-  async function describeMrDetails(
-    base: string,
-    token: string,
-    mr: GlMr,
-    myUsername?: string,
-  ): Promise<{ summary: MergeRequest; approvedByMe: boolean; reviewSince: string }> {
+  async function describeMrDetails(base: string, token: string, mr: GlMr, myUsername?: string): Promise<MrDetails> {
     const project = mr.references?.full?.split("!")[0] ?? String(mr.project_id);
     const ref = `${project.split("/").pop()}!${mr.iid}`;
     const summary: MergeRequest = {
@@ -368,25 +392,39 @@ export default async function plugin(bb: BbPluginApi) {
       pipeline: null,
       approvals: null,
       reviewers: mr.reviewers?.length ?? 0,
+      review: null,
       mergeable: mr.detailed_merge_status === "mergeable",
     };
-    if (mr.state !== "opened") return { summary, approvedByMe: false, reviewSince: mr.created_at };
+    if (mr.state !== "opened") {
+      return { summary, approvedByMe: false, changesRequestedByMe: false, reviewSince: mr.created_at };
+    }
     const prefix = `/projects/${mr.project_id}/merge_requests/${mr.iid}`;
     // Details are best effort: one failed read leaves its field empty instead of hiding the MR.
-    const [detail, discussions, approvals] = await Promise.all([
+    const [detail, discussions, approvals, reviewers] = await Promise.all([
       gitlab<{ head_pipeline?: { status?: string } | null }>(base, token, prefix).catch(() => null),
       gitlabPaginated<GlDiscussion>(base, token, `${prefix}/discussions?per_page=100`, MAX_GITLAB_PAGES).catch(() => null),
       gitlab<GlApprovals>(base, token, `${prefix}/approvals`).catch(() => null),
+      gitlab<GlReviewer[]>(base, token, `${prefix}/reviewers`).catch(() => null),
     ]);
     summary.pipeline = detail?.head_pipeline?.status ?? null;
     summary.unresolved = discussions
       ? discussions.filter((d) => d.notes?.[0]?.resolvable && !d.notes[0].resolved).length
       : null;
     summary.approvals = approvals ? (approvals.approved_by?.length ?? 0) : null;
+    // Re-requesting review resets the reviewer's state to `unreviewed`, so an earlier "requested changes"
+    // system note is what tells a second round from the first.
+    if (reviewers?.some((r) => r.state === "requested_changes")) summary.review = "changesRequested";
+    else if (reviewers?.some((r) => r.state === "unreviewed" || r.state === "review_started")) {
+      const hadChangesRequested = discussions?.some((d) => d.notes?.some((n) => n.system && n.body === "requested changes"));
+      summary.review = hadChangesRequested ? "reReview" : "inReview";
+    }
 
     const myLower = myUsername?.toLowerCase();
     const approvedByMe = myLower
       ? (approvals?.approved_by?.some((a) => a.user?.username?.toLowerCase() === myLower) ?? false)
+      : false;
+    const changesRequestedByMe = myLower
+      ? (reviewers?.some((r) => r.user?.username?.toLowerCase() === myLower && r.state === "requested_changes") ?? false)
       : false;
 
     let reviewSince = mr.created_at;
@@ -404,7 +442,7 @@ export default async function plugin(bb: BbPluginApi) {
       }
       if (latestReq) reviewSince = latestReq;
     }
-    return { summary, approvedByMe, reviewSince };
+    return { summary, approvedByMe, changesRequestedByMe, reviewSince };
   }
 
   function attentionOf(issue: Omit<Issue, "attention">): Attention[] {
@@ -425,7 +463,10 @@ export default async function plugin(bb: BbPluginApi) {
       }
       if (mr.conflicts) items.push({ text: "MR has conflicts", tone: "bad", url: mr.url });
       if (mr.pipeline === "failed") items.push({ text: "CI failed", tone: "bad", url: mr.url });
-      if (issue.group !== "reopened" && (mr.unresolved ?? 0) > 0) {
+      if (mr.review === "changesRequested") items.push({ text: "Changes requested", tone: "warn", url: mr.url });
+      // While a reviewer holds the MR, open threads are theirs to resolve.
+      const awaitsReviewer = mr.review === "inReview" || mr.review === "reReview";
+      if (issue.group !== "reopened" && !awaitsReviewer && (mr.unresolved ?? 0) > 0) {
         items.push({ text: `${mr.unresolved} unresolved`, tone: "warn", url: mr.url });
       }
     }
@@ -456,7 +497,7 @@ export default async function plugin(bb: BbPluginApi) {
     for (const { mrs } of matched) for (const mr of mrs) unique.set(mr.web_url, mr);
     for (const mr of gl?.reviewMrs ?? []) unique.set(mr.web_url, mr);
 
-    const described = new Map<string, { summary: MergeRequest; approvedByMe: boolean; reviewSince: string }>();
+    const described = new Map<string, MrDetails>();
     const stateSinceByIssue = new Map<string, string | null>();
 
     await Promise.all([
@@ -486,7 +527,14 @@ export default async function plugin(bb: BbPluginApi) {
       // Projects with their own state field (named otherwise) still show it, but land in Other.
       const anyState = field ?? issue.customFields?.find((f) => f.$type?.includes("State"));
       const state = anyState?.value?.name ?? null;
-      const group = groupOf(state, issue.resolved != null, field !== undefined);
+      let group = groupOf(state, issue.resolved != null, field !== undefined);
+      // Issues without testing are resolved by a robot after the release, so merged ones only wait for it.
+      const needTesting = issue.customFields?.find((f) => f.name === s.needTestingField)?.value?.name?.toLowerCase();
+      const allMerged = mrs.some((mr) => mr.state === "merged") && mrs.every((mr) => mr.state !== "opened");
+      if (group !== "released" && group !== "reopened" && NO_VALUES.has(needTesting ?? "")) {
+        if (allMerged) group = "awaitingRelease";
+        else if (group === "testing") group = "awaitingMerge";
+      }
       const base = {
         id: issue.idReadable,
         title: cleanTitle(issue.summary ?? ""),
@@ -514,6 +562,7 @@ export default async function plugin(bb: BbPluginApi) {
           title: mr.title,
           author: mr.author?.name ?? mr.author?.username ?? "",
           approvedByMe: info.approvedByMe,
+          changesRequestedByMe: info.changesRequestedByMe,
           reviewSince: info.reviewSince,
         };
       })
@@ -540,6 +589,11 @@ export default async function plugin(bb: BbPluginApi) {
         cached = { at: Date.now(), value };
       }
       return value;
+    },
+    projectFilter: async () => ({ projects: (await bb.storage.kv.get<string[]>(PROJECT_FILTER_KEY)) ?? [] }),
+    setProjectFilter: async ({ projects }) => {
+      await bb.storage.kv.set(PROJECT_FILTER_KEY, projects);
+      return { projects };
     },
     moveState: async ({ issueId, state, comment }) => {
       const { settings: s } = await youtrackAuth();
