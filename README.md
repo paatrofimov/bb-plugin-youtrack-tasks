@@ -24,4 +24,8 @@ The plugin reads merge requests created by you (`scope=created_by_me`) updated w
 2. In the plugin settings, set the YouTrack and GitLab URLs.
 3. Tokens: set them in the settings. Without them, the plugin uses `YOUTRACK_TOKEN` and `GITLAB_TOKEN` from the bb server's environment, and for GitLab also the token that `glab` keeps for that host.
 
+When a request fails, the widget says what to do: a 401 means the token is invalid or expired, a 403 page from a proxy in front of the service usually means the VPN is off, and a request that gets no answer means the service is unreachable.
+
+Tests: `npm test`; type check: `npm run typecheck`.
+
 The plugin only reads from YouTrack and GitLab, except for **Back to work**, which runs a YouTrack command that changes the state and can add a comment.

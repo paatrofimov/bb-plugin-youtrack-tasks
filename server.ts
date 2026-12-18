@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { fetchService } from "./fetch-service.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -255,16 +256,11 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function youtrack<T>(path: string, init?: { method: "POST"; body: unknown }): Promise<T> {
     const { base, token } = await youtrackAuth();
-    const response = await fetch(`${base}/api${path}`, {
+    const response = await fetchService("YouTrack", `${base}/api${path}`, {
       method: init?.method ?? "GET",
       headers: { Authorization: `Bearer ${token}`, Accept: "application/json", "Content-Type": "application/json" },
       body: init ? JSON.stringify(init.body) : undefined,
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
-    if (!response.ok) {
-      const detail = await response.text().catch(() => "");
-      throw new Error(`YouTrack ${response.status}: ${detail.slice(0, 200)}`);
-    }
+    }, REQUEST_TIMEOUT_MS);
     return (await response.json()) as T;
   }
 
@@ -348,11 +344,9 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   async function gitlabRequest<T>(base: string, token: string, path: string): Promise<{ data: T; nextPage: string }> {
-    const response = await fetch(`${base}/api/v4${path}`, {
+    const response = await fetchService("GitLab", `${base}/api/v4${path}`, {
       headers: { "PRIVATE-TOKEN": token, Accept: "application/json" },
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
-    if (!response.ok) throw new Error(`GitLab ${response.status} for ${path.split("?")[0]}`);
+    }, REQUEST_TIMEOUT_MS);
     return { data: (await response.json()) as T, nextPage: response.headers.get("x-next-page")?.trim() ?? "" };
   }
 

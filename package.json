@@ -1,7 +1,11 @@
 {
   "name": "bb-plugin-youtrack-tasks",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "type": "module",
+  "scripts": {
+    "test": "node --test fetch-service.test.ts",
+    "typecheck": "tsc --noEmit -p ."
+  },
   "keywords": [
     "bb-plugin",
     "youtrack",
